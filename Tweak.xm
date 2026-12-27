@@ -1,12 +1,13 @@
 //
 //  Tweak.xm
-//  LiquidTabFix v2
+//  LiquidTabFix v2.0.1
 //
-//  Features:
-//  1. 透明穿透底栏 (LiquidTabFix.clearTabBarBackground, default: YES)
-//  2. 移除底部边缘模糊带 (LiquidTabFix.hideBottomEdgeEffect, default: YES)
-//  3. 自适应深色模式（实验性）(LiquidTabFix.adaptiveDarkMode, default: NO)
-//  4. 三指长按呼出原生 App 内设置面板
+//  Fixes in v2.0.1:
+//  1. Eliminated UITabBar -layoutSubviews infinite loop (static transparent UIImage + strict idempotency + re-entrancy guard)
+//  2. Added isHidden check before setHidden: on bottomEdgeEffect / _UIScrollPocket; scoped strictly to UIScrollView & UITabBar
+//  3. Removed UIWindow -didMoveToWindow; narrowed & throttled UIWindow -traitCollectionDidChange:
+//  4. True zero-overhead bypass when adaptiveDarkMode == NO across UIView/UILabel/UITextView/UITextField/WKWebView
+//  5. Removed early NSUserDefaults call from %ctor (pure lazy loading)
 //
 
 #import <UIKit/UIKit.h>
@@ -24,6 +25,7 @@ static NSString * const kLTFPreferencesChangedNotification = @"LiquidTabFixPrefe
 // Associated Object Keys
 static const void *kLTFGestureInstalledKey = &kLTFGestureInstalledKey;
 static const void *kLTFTabBarSavedStateKey = &kLTFTabBarSavedStateKey;
+static const void *kLTFTabBarApplyingKey = &kLTFTabBarApplyingKey;
 static const void *kLTFOrigHiddenKey = &kLTFOrigHiddenKey;
 static const void *kLTFOrigAlphaKey = &kLTFOrigAlphaKey;
 static const void *kLTFOrigBgColorKey = &kLTFOrigBgColorKey;
@@ -34,6 +36,7 @@ static const void *kLTFInsideSettingsKey = &kLTFInsideSettingsKey;
 
 // Thread-local re-entrancy guard for dark-mode setters
 static NSString * const kLTFApplyingDarkKey = @"kLTFApplyingDarkKey";
+static BOOL gLTFRefreshScheduled = NO;
 
 // MARK: - Forward Declarations
 
@@ -42,20 +45,21 @@ static BOOL LTFIsClearTabBarEnabled(void);
 static BOOL LTFIsHideBottomEdgeEnabled(void);
 static BOOL LTFIsAdaptiveDarkEnabled(void);
 
+static UIImage *LTFSharedEmptyImage(void);
 static BOOL LTFIsInsideSettingsView(UIView *view);
 static BOOL LTFIsGlassOrPlatterView(UIView *view);
 static BOOL LTFIsDarkModeForView(UIView *view);
 
 static void LTFApplyClearTabBar(UITabBar *tabBar);
 static void LTFApplyBottomEdgeEffectForScrollView(UIScrollView *scrollView);
-static void LTFApplyBottomEdgeEffectForView(UIView *view);
+static void LTFApplyBottomEdgeEffectForTabBar(UITabBar *tabBar);
 static void LTFApplyAdaptiveDarkToView(UIView *view);
 static void LTFRestoreAdaptiveDarkOnView(UIView *view);
 static void LTFApplyDarkCSSToWebView(WKWebView *webView);
 static void LTFRefreshViewTree(UIView *view, NSInteger depth);
-static void LTFRefreshAllWindows(void);
+static void LTFScheduleRefreshAllWindows(void);
 
-// MARK: - Preferences
+// MARK: - Preferences (Pure Lazy Loading)
 
 static void LTFRegisterDefaultsIfNeeded(void) {
     static dispatch_once_t onceToken;
@@ -82,6 +86,15 @@ static BOOL LTFIsHideBottomEdgeEnabled(void) {
 static BOOL LTFIsAdaptiveDarkEnabled(void) {
     LTFRegisterDefaultsIfNeeded();
     return [[NSUserDefaults standardUserDefaults] boolForKey:kLTFKeyAdaptiveDark];
+}
+
+static UIImage *LTFSharedEmptyImage(void) {
+    static UIImage *emptyImg = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        emptyImg = [[UIImage alloc] init];
+    });
+    return emptyImg;
 }
 
 // MARK: - Utility Guards
@@ -150,7 +163,6 @@ static BOOL LTFIsRaisedCenterButton(UIView *subview, UITabBar *tabBar) {
     if (LTFIsGlassOrPlatterView(subview)) return YES;
     if (LTFIsBadgeView(subview)) return YES;
 
-    // A raised button typically extends above the tabBar's top boundary
     CGRect frameInTabBar = [tabBar convertRect:subview.bounds fromView:subview];
     if (frameInTabBar.origin.y < -2.0) {
         return YES;
@@ -188,22 +200,40 @@ static void LTFSetApplyingDark(BOOL flag) {
     [NSThread currentThread].threadDictionary[kLTFApplyingDarkKey] = @(flag);
 }
 
-// MARK: - Feature 1: Clear Tab Bar Background
+// MARK: - Feature 1: Clear Tab Bar Background (Idempotent & Re-entrancy Guarded)
 
 @interface LTFTabBarSavedState : NSObject
 @property (nonatomic, assign) BOOL translucent;
 @property (nonatomic, strong) UIColor *backgroundColor;
+@property (nonatomic, strong) UIColor *barTintColor;
 @property (nonatomic, strong) UIImage *backgroundImage;
 @property (nonatomic, strong) UIImage *shadowImage;
 @property (nonatomic, strong) UITabBarAppearance *standardAppearance;
 @property (nonatomic, strong) UITabBarAppearance *scrollEdgeAppearance;
+@property (nonatomic, strong) UITabBarAppearance *cachedClearAppearance;
+@property (nonatomic, strong) UITabBarAppearance *cachedClearScrollEdgeAppearance;
 @end
 
 @implementation LTFTabBarSavedState
 @end
 
+static UITabBarAppearance *LTFBuildTransparentTabBarAppearance(UITabBarAppearance *base) {
+    UITabBarAppearance *appearance = base ? [base copy] : [[UITabBarAppearance alloc] init];
+    [appearance configureWithTransparentBackground];
+    appearance.backgroundColor = [UIColor clearColor];
+    appearance.shadowColor = [UIColor clearColor];
+    appearance.backgroundEffect = nil;
+    UIImage *empty = LTFSharedEmptyImage();
+    appearance.backgroundImage = empty;
+    appearance.shadowImage = empty;
+    return appearance;
+}
+
 static void LTFHideFlatBarBackgroundSubviews(UIView *container, UITabBar *tabBar, BOOL shouldClear) {
     if (!container) return;
+    CGFloat minWidth = tabBar.bounds.size.width * 0.6;
+    if (minWidth <= 0) return;
+
     for (UIView *sub in container.subviews) {
         if (LTFIsRaisedCenterButton(sub, tabBar)) {
             continue;
@@ -217,20 +247,22 @@ static void LTFHideFlatBarBackgroundSubviews(UIView *container, UITabBar *tabBar
                 objc_setAssociatedObject(sub, kLTFOrigAlphaKey, @(sub.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             if ([sub isKindOfClass:[UIImageView class]]) {
-                UIImageView *iv = (UIImageView *)sub;
-                // Only hide wide flat background/shadow strips spanning across the tab bar
-                if (iv.bounds.size.width >= tabBar.bounds.size.width * 0.6) {
-                    iv.alpha = 0.0;
+                if (sub.bounds.size.width >= minWidth && sub.alpha != 0.0) {
+                    sub.alpha = 0.0;
                 }
-            } else if (sub.bounds.size.width >= tabBar.bounds.size.width * 0.6) {
-                sub.backgroundColor = [UIColor clearColor];
-                // Recurse into flat container views (e.g. _UIBarBackgroundShadowContentImageView)
+            } else if (sub.bounds.size.width >= minWidth) {
+                if (sub.backgroundColor != [UIColor clearColor]) {
+                    sub.backgroundColor = [UIColor clearColor];
+                }
                 LTFHideFlatBarBackgroundSubviews(sub, tabBar, YES);
             }
         } else {
             NSNumber *origAlpha = objc_getAssociatedObject(sub, kLTFOrigAlphaKey);
             if (origAlpha) {
-                sub.alpha = [origAlpha doubleValue];
+                CGFloat targetAlpha = [origAlpha doubleValue];
+                if (sub.alpha != targetAlpha) {
+                    sub.alpha = targetAlpha;
+                }
             }
             LTFHideFlatBarBackgroundSubviews(sub, tabBar, NO);
         }
@@ -239,12 +271,17 @@ static void LTFHideFlatBarBackgroundSubviews(UIView *container, UITabBar *tabBar
 
 static void LTFApplyClearTabBar(UITabBar *tabBar) {
     if (!tabBar) return;
+    if ([objc_getAssociatedObject(tabBar, kLTFTabBarApplyingKey) boolValue]) {
+        return;
+    }
+    objc_setAssociatedObject(tabBar, kLTFTabBarApplyingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     LTFTabBarSavedState *saved = objc_getAssociatedObject(tabBar, kLTFTabBarSavedStateKey);
     if (!saved) {
         saved = [[LTFTabBarSavedState alloc] init];
         saved.translucent = tabBar.translucent;
         saved.backgroundColor = tabBar.backgroundColor;
+        saved.barTintColor = tabBar.barTintColor;
         saved.backgroundImage = tabBar.backgroundImage;
         saved.shadowImage = tabBar.shadowImage;
         if (@available(iOS 13.0, *)) {
@@ -257,47 +294,75 @@ static void LTFApplyClearTabBar(UITabBar *tabBar) {
     }
 
     BOOL enabled = LTFIsClearTabBarEnabled();
+    UIImage *clearImg = LTFSharedEmptyImage();
+    UIColor *clearColor = [UIColor clearColor];
 
     if (enabled) {
-        tabBar.translucent = YES;
-        tabBar.backgroundColor = [UIColor clearColor];
-        tabBar.backgroundImage = [[UIImage alloc] init];
-        tabBar.shadowImage = [[UIImage alloc] init];
+        if (!tabBar.isTranslucent) {
+            tabBar.translucent = YES;
+        }
+        if (tabBar.backgroundColor != clearColor) {
+            tabBar.backgroundColor = clearColor;
+        }
+        if (tabBar.barTintColor != nil) {
+            tabBar.barTintColor = nil;
+        }
+        if (tabBar.backgroundImage != clearImg) {
+            tabBar.backgroundImage = clearImg;
+        }
+        if (tabBar.shadowImage != clearImg) {
+            tabBar.shadowImage = clearImg;
+        }
 
         if (@available(iOS 13.0, *)) {
-            UITabBarAppearance *appearance = tabBar.standardAppearance ? [tabBar.standardAppearance copy] : [[UITabBarAppearance alloc] init];
-            [appearance configureWithTransparentBackground];
-            appearance.backgroundColor = [UIColor clearColor];
-            appearance.shadowColor = [UIColor clearColor];
-            appearance.backgroundEffect = nil;
-            appearance.backgroundImage = [[UIImage alloc] init];
-            appearance.shadowImage = [[UIImage alloc] init];
-            tabBar.standardAppearance = appearance;
+            if (!saved.cachedClearAppearance) {
+                saved.cachedClearAppearance = LTFBuildTransparentTabBarAppearance(saved.standardAppearance);
+            }
+            if (tabBar.standardAppearance != saved.cachedClearAppearance) {
+                tabBar.standardAppearance = saved.cachedClearAppearance;
+            }
             if (@available(iOS 15.0, *)) {
-                tabBar.scrollEdgeAppearance = [appearance copy];
+                if (!saved.cachedClearScrollEdgeAppearance) {
+                    saved.cachedClearScrollEdgeAppearance = [saved.cachedClearAppearance copy];
+                }
+                if (tabBar.scrollEdgeAppearance != saved.cachedClearScrollEdgeAppearance) {
+                    tabBar.scrollEdgeAppearance = saved.cachedClearScrollEdgeAppearance;
+                }
             }
         }
 
-        // Only strip flat _UIBarBackground containers; leave Liquid Glass capsules, badges & raised buttons untouched.
         for (UIView *sub in tabBar.subviews) {
             if (LTFClassNameContains(sub, @[@"_UIBarBackground", @"UIBarBackground"]) &&
                 !LTFIsGlassOrPlatterView(sub)) {
-                sub.backgroundColor = [UIColor clearColor];
+                if (sub.backgroundColor != clearColor) {
+                    sub.backgroundColor = clearColor;
+                }
                 LTFHideFlatBarBackgroundSubviews(sub, tabBar, YES);
             }
         }
     } else if (saved) {
-        tabBar.translucent = saved.translucent;
-        tabBar.backgroundColor = saved.backgroundColor;
-        tabBar.backgroundImage = saved.backgroundImage;
-        tabBar.shadowImage = saved.shadowImage;
+        if (tabBar.isTranslucent != saved.translucent) {
+            tabBar.translucent = saved.translucent;
+        }
+        if (tabBar.backgroundColor != saved.backgroundColor) {
+            tabBar.backgroundColor = saved.backgroundColor;
+        }
+        if (tabBar.barTintColor != saved.barTintColor) {
+            tabBar.barTintColor = saved.barTintColor;
+        }
+        if (tabBar.backgroundImage != saved.backgroundImage) {
+            tabBar.backgroundImage = saved.backgroundImage;
+        }
+        if (tabBar.shadowImage != saved.shadowImage) {
+            tabBar.shadowImage = saved.shadowImage;
+        }
         if (@available(iOS 13.0, *)) {
-            if (saved.standardAppearance) {
+            if (saved.standardAppearance && tabBar.standardAppearance != saved.standardAppearance) {
                 tabBar.standardAppearance = saved.standardAppearance;
             }
         }
         if (@available(iOS 15.0, *)) {
-            if (saved.scrollEdgeAppearance) {
+            if (saved.scrollEdgeAppearance && tabBar.scrollEdgeAppearance != saved.scrollEdgeAppearance) {
                 tabBar.scrollEdgeAppearance = saved.scrollEdgeAppearance;
             }
         }
@@ -307,24 +372,31 @@ static void LTFApplyClearTabBar(UITabBar *tabBar) {
             }
         }
     }
+
+    objc_setAssociatedObject(tabBar, kLTFTabBarApplyingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-// MARK: - Feature 2: Hide Bottom Edge Effect (iOS 26/27 UIScrollEdgeEffect / _UIScrollPocket)
+// MARK: - Feature 2: Hide Bottom Edge Effect (Idempotent, Scoped to UIScrollView & UITabBar)
 
 static void LTFSetObjectHiddenSafely(id obj, BOOL hide) {
     if (!obj) return;
+    SEL isHiddenSel = NSSelectorFromString(@"isHidden");
     SEL setHiddenSel = NSSelectorFromString(@"setHidden:");
-    if ([obj respondsToSelector:setHiddenSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, setHiddenSel, hide);
+    if (![obj respondsToSelector:setHiddenSel]) return;
+
+    if ([obj respondsToSelector:isHiddenSel]) {
+        BOOL currentHidden = ((BOOL (*)(id, SEL))objc_msgSend)(obj, isHiddenSel);
+        if (currentHidden == hide) {
+            return;
+        }
     }
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(obj, setHiddenSel, hide);
 }
 
 static void LTFApplyBottomEdgeEffectForScrollView(UIScrollView *scrollView) {
-    if (!scrollView) return;
+    if (!scrollView || LTFIsInsideSettingsView(scrollView)) return;
     BOOL hide = LTFIsHideBottomEdgeEnabled();
 
-    // Safely query iOS 26/27 UIScrollEdgeEffect API via selector (compiles cleanly on any SDK).
-    // NEVER touch topEdgeEffect!
     SEL bottomEdgeSel = NSSelectorFromString(@"bottomEdgeEffect");
     if ([scrollView respondsToSelector:bottomEdgeSel]) {
         id bottomEffect = ((id (*)(id, SEL))objc_msgSend)(scrollView, bottomEdgeSel);
@@ -333,17 +405,14 @@ static void LTFApplyBottomEdgeEffectForScrollView(UIScrollView *scrollView) {
         }
     }
 
-    // Also hide bottom-positioned _UIScrollPocket / ScrollEdgeEffect blur strips without touching top pockets or glass capsules.
     CGFloat height = scrollView.bounds.size.height;
     for (UIView *sub in scrollView.subviews) {
         if (!LTFClassNameContains(sub, @[@"UIScrollPocket", @"ScrollPocket", @"ScrollEdgeEffect"])) {
             continue;
         }
-        // Strictly skip anything explicitly named Top
         if (LTFClassNameContains(sub, @[@"Top", @"Upper"])) {
             continue;
         }
-        // Strictly ensure this pocket sits in the bottom region of the scroll view
         if (height > 100.0 && sub.frame.origin.y < height * 0.55) {
             continue;
         }
@@ -352,56 +421,35 @@ static void LTFApplyBottomEdgeEffectForScrollView(UIScrollView *scrollView) {
             if (objc_getAssociatedObject(sub, kLTFOrigHiddenKey) == nil) {
                 objc_setAssociatedObject(sub, kLTFOrigHiddenKey, @(sub.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
-            sub.hidden = YES;
+            if (!sub.hidden) {
+                sub.hidden = YES;
+            }
         } else {
             NSNumber *origHidden = objc_getAssociatedObject(sub, kLTFOrigHiddenKey);
             if (origHidden) {
-                sub.hidden = [origHidden boolValue];
-            }
-        }
-    }
-}
-
-static void LTFApplyBottomEdgeEffectForView(UIView *view) {
-    if (!view || LTFIsInsideSettingsView(view)) return;
-    BOOL hide = LTFIsHideBottomEdgeEnabled();
-
-    // Only apply to containers that might host bottom edge effects
-    SEL bottomEdgeSel = NSSelectorFromString(@"bottomEdgeEffect");
-    if ([view respondsToSelector:bottomEdgeSel]) {
-        id bottomEffect = ((id (*)(id, SEL))objc_msgSend)(view, bottomEdgeSel);
-        if (bottomEffect) {
-            LTFSetObjectHiddenSafely(bottomEffect, hide);
-        }
-    }
-
-    // Skip glass capsules themselves (e.g. inside UITabBar platter)
-    if (LTFClassNameContains(view, @[@"UIScrollPocket", @"ScrollPocket"])) {
-        if (LTFClassNameContains(view, @[@"Top", @"Upper"])) {
-            return;
-        }
-        UIView *refView = view.superview ?: view.window;
-        if (refView && refView.bounds.size.height > 100.0) {
-            CGRect frameInRef = [refView convertRect:view.bounds fromView:view];
-            // Only hide bottom-aligned pockets (avoid touching top navigation bar pocket)
-            if (frameInRef.origin.y >= refView.bounds.size.height * 0.55) {
-                if (hide) {
-                    if (objc_getAssociatedObject(view, kLTFOrigHiddenKey) == nil) {
-                        objc_setAssociatedObject(view, kLTFOrigHiddenKey, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    }
-                    view.hidden = YES;
-                } else {
-                    NSNumber *origHidden = objc_getAssociatedObject(view, kLTFOrigHiddenKey);
-                    if (origHidden) {
-                        view.hidden = [origHidden boolValue];
-                    }
+                BOOL target = [origHidden boolValue];
+                if (sub.hidden != target) {
+                    sub.hidden = target;
                 }
             }
         }
     }
 }
 
-// MARK: - Feature 3: Adaptive Dark Mode (Experimental)
+static void LTFApplyBottomEdgeEffectForTabBar(UITabBar *tabBar) {
+    if (!tabBar) return;
+    BOOL hide = LTFIsHideBottomEdgeEnabled();
+
+    SEL bottomEdgeSel = NSSelectorFromString(@"bottomEdgeEffect");
+    if ([tabBar respondsToSelector:bottomEdgeSel]) {
+        id bottomEffect = ((id (*)(id, SEL))objc_msgSend)(tabBar, bottomEdgeSel);
+        if (bottomEffect) {
+            LTFSetObjectHiddenSafely(bottomEffect, hide);
+        }
+    }
+}
+
+// MARK: - Feature 3: Adaptive Dark Mode (Experimental, Zero Overhead When OFF)
 
 static BOOL LTFExtractRGBA(UIColor *color, CGFloat *r, CGFloat *g, CGFloat *b, CGFloat *a) {
     if (!color) return NO;
@@ -470,16 +518,23 @@ static BOOL LTFShouldSkipDarkView(UIView *view) {
 
 static void LTFRestoreAdaptiveDarkOnView(UIView *view) {
     if (!view || LTFIsInsideSettingsView(view)) return;
+
+    UIColor *origBg = objc_getAssociatedObject(view, kLTFOrigBgColorKey);
+    UIColor *origText = objc_getAssociatedObject(view, kLTFOrigTextColorKey);
+    NSNumber *origStyle = [view isKindOfClass:[UIWindow class]] ? objc_getAssociatedObject(view, kLTFOrigUserInterfaceStyleKey) : nil;
+
+    if (!origBg && !origText && !origStyle) {
+        return;
+    }
+
     if (LTFIsApplyingDark()) return;
     LTFSetApplyingDark(YES);
 
-    UIColor *origBg = objc_getAssociatedObject(view, kLTFOrigBgColorKey);
     if (origBg) {
         view.backgroundColor = origBg;
         objc_setAssociatedObject(view, kLTFOrigBgColorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    UIColor *origText = objc_getAssociatedObject(view, kLTFOrigTextColorKey);
     if (origText) {
         if ([view isKindOfClass:[UILabel class]]) {
             ((UILabel *)view).textColor = origText;
@@ -491,13 +546,10 @@ static void LTFRestoreAdaptiveDarkOnView(UIView *view) {
         objc_setAssociatedObject(view, kLTFOrigTextColorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    if ([view isKindOfClass:[UIWindow class]]) {
+    if (origStyle) {
         if (@available(iOS 13.0, *)) {
-            NSNumber *origStyle = objc_getAssociatedObject(view, kLTFOrigUserInterfaceStyleKey);
-            if (origStyle) {
-                view.overrideUserInterfaceStyle = (UIUserInterfaceStyle)[origStyle integerValue];
-                objc_setAssociatedObject(view, kLTFOrigUserInterfaceStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
+            view.overrideUserInterfaceStyle = (UIUserInterfaceStyle)[origStyle integerValue];
+            objc_setAssociatedObject(view, kLTFOrigUserInterfaceStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
 
@@ -511,7 +563,6 @@ static void LTFApplyAdaptiveDarkToView(UIView *view) {
         return;
     }
 
-    // Follow system appearance: keep Light mode 100% original untouched!
     if (!LTFIsDarkModeForView(view)) {
         LTFRestoreAdaptiveDarkOnView(view);
         return;
@@ -521,7 +572,6 @@ static void LTFApplyAdaptiveDarkToView(UIView *view) {
     if (LTFIsApplyingDark()) return;
     LTFSetApplyingDark(YES);
 
-    // Override forced UIUserInterfaceStyleLight lock on UIWindow
     if ([view isKindOfClass:[UIWindow class]]) {
         if (@available(iOS 13.0, *)) {
             if (view.overrideUserInterfaceStyle == UIUserInterfaceStyleLight) {
@@ -533,7 +583,6 @@ static void LTFApplyAdaptiveDarkToView(UIView *view) {
         }
     }
 
-    // Background color softening (skip UIButton backgrounds)
     if (![view isKindOfClass:[UIButton class]]) {
         UIColor *bg = view.backgroundColor;
         if (bg && LTFIsNearWhiteOpaque(bg)) {
@@ -544,7 +593,6 @@ static void LTFApplyAdaptiveDarkToView(UIView *view) {
         }
     }
 
-    // Text color inversion for near-black opaque labels/fields
     if ([view isKindOfClass:[UILabel class]]) {
         UILabel *label = (UILabel *)view;
         UIColor *tc = label.textColor;
@@ -604,14 +652,16 @@ static NSString *LTFDarkWebViewJS(BOOL enable) {
     }
 }
 
-static void LTFApplyDarkCSSToWebView(WKWebView *webView) {
+static void LTFApplyDarkCSSToWebView(WKWebView *webView, BOOL allowRemoveWhenOff) {
     if (!webView) return;
-    BOOL shouldDark = LTFIsAdaptiveDarkEnabled() && LTFIsDarkModeForView(webView);
+    BOOL enabled = LTFIsAdaptiveDarkEnabled();
+    if (!enabled && !allowRemoveWhenOff) return;
+    BOOL shouldDark = enabled && LTFIsDarkModeForView(webView);
     NSString *js = LTFDarkWebViewJS(shouldDark);
     [webView evaluateJavaScript:js completionHandler:nil];
 }
 
-// MARK: - Tree Refresh
+// MARK: - Throttled Tree Refresh
 
 static void LTFRefreshViewTree(UIView *view, NSInteger depth) {
     if (!view || depth > 28) return;
@@ -619,14 +669,13 @@ static void LTFRefreshViewTree(UIView *view, NSInteger depth) {
 
     if ([view isKindOfClass:[UITabBar class]]) {
         LTFApplyClearTabBar((UITabBar *)view);
+        LTFApplyBottomEdgeEffectForTabBar((UITabBar *)view);
     }
     if ([view isKindOfClass:[UIScrollView class]]) {
         LTFApplyBottomEdgeEffectForScrollView((UIScrollView *)view);
     }
-    LTFApplyBottomEdgeEffectForView(view);
-
     if ([view isKindOfClass:[WKWebView class]]) {
-        LTFApplyDarkCSSToWebView((WKWebView *)view);
+        LTFApplyDarkCSSToWebView((WKWebView *)view, YES);
     }
 
     LTFApplyAdaptiveDarkToView(view);
@@ -636,8 +685,13 @@ static void LTFRefreshViewTree(UIView *view, NSInteger depth) {
     }
 }
 
-static void LTFRefreshAllWindows(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+static void LTFScheduleRefreshAllWindows(void) {
+    if (gLTFRefreshScheduled) return;
+    gLTFRefreshScheduled = YES;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        gLTFRefreshScheduled = NO;
+
         NSArray<UIWindow *> *windows = nil;
         if (@available(iOS 13.0, *)) {
             NSMutableArray<UIWindow *> *collected = [NSMutableArray array];
@@ -724,7 +778,7 @@ static void LTFRefreshAllWindows(void) {
     if (section == 0) {
         return @"部分改动切换后重开 App 效果最完整。三指长按屏幕 0.7 秒可随时呼出此面板。";
     }
-    return @"偏好设置按 App 独立保存（LiquidTabFix v2.0.0）";
+    return @"偏好设置按 App 独立保存（LiquidTabFix v2.0.1）";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -780,7 +834,7 @@ static void LTFRefreshAllWindows(void) {
     [defaults synchronize];
 
     [[NSNotificationCenter defaultCenter] postNotificationName:kLTFPreferencesChangedNotification object:nil];
-    LTFRefreshAllWindows();
+    LTFScheduleRefreshAllWindows();
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -794,7 +848,7 @@ static void LTFRefreshAllWindows(void) {
 
         [tableView reloadData];
         [[NSNotificationCenter defaultCenter] postNotificationName:kLTFPreferencesChangedNotification object:nil];
-        LTFRefreshAllWindows();
+        LTFScheduleRefreshAllWindows();
     }
 }
 
@@ -851,7 +905,6 @@ static UIViewController *LTFTopMostViewController(UIWindow *window) {
     UIViewController *top = LTFTopMostViewController(window);
     if (!top) return;
 
-    // Avoid presenting a second copy if already visible
     if ([top isKindOfClass:[LTFSettingsViewController class]] ||
         ([top isKindOfClass:[UINavigationController class]] &&
          [((UINavigationController *)top).viewControllers.firstObject isKindOfClass:[LTFSettingsViewController class]])) {
@@ -898,17 +951,16 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 - (void)makeKeyAndVisible {
     %orig;
     LTFInstallGestureOnWindow(self);
-    LTFApplyAdaptiveDarkToView(self);
-}
-
-- (void)didMoveToWindow {
-    %orig;
-    LTFInstallGestureOnWindow(self);
-    LTFApplyAdaptiveDarkToView(self);
+    if (LTFIsAdaptiveDarkEnabled()) {
+        LTFApplyAdaptiveDarkToView(self);
+    }
 }
 
 - (void)setOverrideUserInterfaceStyle:(UIUserInterfaceStyle)style {
-    if (LTFIsAdaptiveDarkEnabled() && LTFIsDarkModeForView(self) && style == UIUserInterfaceStyleLight && !LTFIsApplyingDark()) {
+    if (LTFIsAdaptiveDarkEnabled() &&
+        !LTFIsApplyingDark() &&
+        style == UIUserInterfaceStyleLight &&
+        LTFIsDarkModeForView(self)) {
         if (objc_getAssociatedObject(self, kLTFOrigUserInterfaceStyleKey) == nil) {
             objc_setAssociatedObject(self, kLTFOrigUserInterfaceStyleKey, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -920,10 +972,11 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     %orig;
+    if (!LTFIsAdaptiveDarkEnabled()) return;
+    if (!previousTraitCollection) return;
     if (@available(iOS 13.0, *)) {
-        if (!previousTraitCollection ||
-            [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
-            LTFRefreshAllWindows();
+        if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+            LTFScheduleRefreshAllWindows();
         }
     }
 }
@@ -935,15 +988,17 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 - (void)didMoveToWindow {
     %orig;
     LTFApplyClearTabBar(self);
+    LTFApplyBottomEdgeEffectForTabBar(self);
 }
 
 - (void)layoutSubviews {
     %orig;
     LTFApplyClearTabBar(self);
+    LTFApplyBottomEdgeEffectForTabBar(self);
 }
 
 - (void)setTranslucent:(BOOL)translucent {
-    if (LTFIsClearTabBarEnabled()) {
+    if (LTFIsClearTabBarEnabled() && !translucent) {
         %orig(YES);
         return;
     }
@@ -951,7 +1006,7 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 }
 
 - (void)setBackgroundColor:(UIColor *)color {
-    if (LTFIsClearTabBarEnabled()) {
+    if (LTFIsClearTabBarEnabled() && color != [UIColor clearColor]) {
         %orig([UIColor clearColor]);
         return;
     }
@@ -959,34 +1014,44 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 }
 
 - (void)setBarTintColor:(UIColor *)color {
-    if (LTFIsClearTabBarEnabled()) {
-        %orig([UIColor clearColor]);
+    if (LTFIsClearTabBarEnabled() && color != nil) {
+        %orig(nil);
         return;
     }
     %orig;
 }
 
 - (void)setStandardAppearance:(UITabBarAppearance *)appearance {
-    if (LTFIsClearTabBarEnabled() && appearance) {
-        UITabBarAppearance *copy = [appearance copy];
-        [copy configureWithTransparentBackground];
-        copy.backgroundColor = [UIColor clearColor];
-        copy.shadowColor = [UIColor clearColor];
-        copy.backgroundEffect = nil;
-        %orig(copy);
+    if (LTFIsClearTabBarEnabled() && appearance &&
+        ![objc_getAssociatedObject(self, kLTFTabBarApplyingKey) boolValue]) {
+        LTFTabBarSavedState *saved = objc_getAssociatedObject(self, kLTFTabBarSavedStateKey);
+        if (saved && saved.cachedClearAppearance && appearance == saved.cachedClearAppearance) {
+            %orig;
+            return;
+        }
+        UITabBarAppearance *clearApp = LTFBuildTransparentTabBarAppearance(appearance);
+        if (saved) {
+            saved.cachedClearAppearance = clearApp;
+        }
+        %orig(clearApp);
         return;
     }
     %orig;
 }
 
 - (void)setScrollEdgeAppearance:(UITabBarAppearance *)appearance {
-    if (LTFIsClearTabBarEnabled() && appearance) {
-        UITabBarAppearance *copy = [appearance copy];
-        [copy configureWithTransparentBackground];
-        copy.backgroundColor = [UIColor clearColor];
-        copy.shadowColor = [UIColor clearColor];
-        copy.backgroundEffect = nil;
-        %orig(copy);
+    if (LTFIsClearTabBarEnabled() && appearance &&
+        ![objc_getAssociatedObject(self, kLTFTabBarApplyingKey) boolValue]) {
+        LTFTabBarSavedState *saved = objc_getAssociatedObject(self, kLTFTabBarSavedStateKey);
+        if (saved && saved.cachedClearScrollEdgeAppearance && appearance == saved.cachedClearScrollEdgeAppearance) {
+            %orig;
+            return;
+        }
+        UITabBarAppearance *clearApp = LTFBuildTransparentTabBarAppearance(appearance);
+        if (saved) {
+            saved.cachedClearScrollEdgeAppearance = clearApp;
+        }
+        %orig(clearApp);
         return;
     }
     %orig;
@@ -1006,10 +1071,8 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
-    if (LTFIsClearTabBarEnabled()) {
-        if (self.tabBarController.tabBar) {
-            LTFApplyClearTabBar(self.tabBarController.tabBar);
-        }
+    if (LTFIsClearTabBarEnabled() && self.tabBarController.tabBar) {
+        LTFApplyClearTabBar(self.tabBarController.tabBar);
     }
     if (LTFIsAdaptiveDarkEnabled() && LTFIsDarkModeForView(self.view)) {
         if (@available(iOS 13.0, *)) {
@@ -1052,13 +1115,16 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (void)didMoveToWindow {
     %orig;
-    LTFApplyBottomEdgeEffectForView(self);
+    if (!LTFIsAdaptiveDarkEnabled()) return;
     LTFApplyAdaptiveDarkToView(self);
 }
 
 - (void)setBackgroundColor:(UIColor *)backgroundColor {
-    if (LTFIsAdaptiveDarkEnabled() &&
-        !LTFIsApplyingDark() &&
+    if (!LTFIsAdaptiveDarkEnabled()) {
+        %orig;
+        return;
+    }
+    if (!LTFIsApplyingDark() &&
         ![self isKindOfClass:[UIButton class]] &&
         !LTFShouldSkipDarkView(self) &&
         LTFIsDarkModeForView(self) &&
@@ -1075,8 +1141,11 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UILabel
 
 - (void)setTextColor:(UIColor *)textColor {
-    if (LTFIsAdaptiveDarkEnabled() &&
-        !LTFIsApplyingDark() &&
+    if (!LTFIsAdaptiveDarkEnabled()) {
+        %orig;
+        return;
+    }
+    if (!LTFIsApplyingDark() &&
         !LTFShouldSkipDarkView(self) &&
         LTFIsDarkModeForView(self) &&
         LTFIsNearBlackOpaque(textColor)) {
@@ -1092,8 +1161,11 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UITextView
 
 - (void)setTextColor:(UIColor *)textColor {
-    if (LTFIsAdaptiveDarkEnabled() &&
-        !LTFIsApplyingDark() &&
+    if (!LTFIsAdaptiveDarkEnabled()) {
+        %orig;
+        return;
+    }
+    if (!LTFIsApplyingDark() &&
         !LTFShouldSkipDarkView(self) &&
         LTFIsDarkModeForView(self) &&
         LTFIsNearBlackOpaque(textColor)) {
@@ -1109,8 +1181,11 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UITextField
 
 - (void)setTextColor:(UIColor *)textColor {
-    if (LTFIsAdaptiveDarkEnabled() &&
-        !LTFIsApplyingDark() &&
+    if (!LTFIsAdaptiveDarkEnabled()) {
+        %orig;
+        return;
+    }
+    if (!LTFIsApplyingDark() &&
         !LTFShouldSkipDarkView(self) &&
         LTFIsDarkModeForView(self) &&
         LTFIsNearBlackOpaque(textColor)) {
@@ -1127,9 +1202,12 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (instancetype)initWithFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
     WKWebView *wv = %orig;
+    if (!LTFIsAdaptiveDarkEnabled()) {
+        return wv;
+    }
     if (wv && configuration.userContentController &&
         ![objc_getAssociatedObject(wv, kLTFWebScriptInstalledKey) boolValue]) {
-        NSString *scriptSource = LTFDarkWebViewJS(LTFIsAdaptiveDarkEnabled() && LTFIsDarkModeForView(wv));
+        NSString *scriptSource = LTFDarkWebViewJS(LTFIsDarkModeForView(wv));
         WKUserScript *script = [[WKUserScript alloc] initWithSource:scriptSource
                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
                                                    forMainFrameOnly:YES];
@@ -1141,29 +1219,35 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (void)didMoveToWindow {
     %orig;
-    LTFApplyDarkCSSToWebView(self);
+    if (!LTFIsAdaptiveDarkEnabled()) return;
+    LTFApplyDarkCSSToWebView(self, NO);
 }
 
 - (WKNavigation *)loadRequest:(NSURLRequest *)request {
     WKNavigation *nav = %orig;
+    if (!LTFIsAdaptiveDarkEnabled()) {
+        return nav;
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LTFApplyDarkCSSToWebView(self);
+        LTFApplyDarkCSSToWebView(self, NO);
     });
     return nav;
 }
 
 - (WKNavigation *)loadHTMLString:(NSString *)string baseURL:(NSURL *)baseURL {
     WKNavigation *nav = %orig;
+    if (!LTFIsAdaptiveDarkEnabled()) {
+        return nav;
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LTFApplyDarkCSSToWebView(self);
+        LTFApplyDarkCSSToWebView(self, NO);
     });
     return nav;
 }
 
 %end
 
-// MARK: - Constructor
+// MARK: - Constructor (No early NSUserDefaults access; lazy-loaded on first read)
 
 %ctor {
-    LTFRegisterDefaultsIfNeeded();
 }
