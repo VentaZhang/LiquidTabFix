@@ -1,13 +1,12 @@
 //
 //  Tweak.xm
-//  LiquidTabFix v2.0.2
+//  LiquidTabFix v2.3.0
 //
-//  Changes in v2.0.2:
-//  1. In-memory static BOOL cache for preferences (lazy-loaded on first read, zero NSUserDefaults on hot paths)
-//  2. Split hooks into %group CoreGroup and %group AdaptiveDarkGroup (zero-hook overhead on UIView/UILabel/UITextView/UITextField/WKWebView when adaptiveDarkMode == NO)
-//  3. Crash hardening for complex apps (main-thread checks, NSMethodSignature return-type checks before objc_msgSend, [scrollView.subviews copy], @try/@catch guards)
-//  4. Filter out private/system UIWindow subclasses before installing 3-finger long-press gesture
-//  5. Fixed Adaptive Dark Mode chicken-and-egg deadlock via CFPreferencesCopyAppValue("AppleInterfaceStyle", kCFPreferencesAnyApplication) + UIUserInterfaceStyleDark
+//  Changes in v2.3.0:
+//  1. Upgraded Dark Mode to 3-state enum (Off / Follow System / Force Dark) with Scheme B segmented control in settings panel
+//  2. Added Force Dark mode bypassing system AppleInterfaceStyle & traitCollection detection (fixes apps locked to Light mode)
+//  3. Unified dark-mode decision via LTFShouldApplyDarkNow() and migrated legacy LiquidTabFix.adaptiveDarkMode preference
+//  4. Preserved lazy-loaded in-memory caching and zero-hook overhead when Dark Mode is Off
 //
 
 #import <UIKit/UIKit.h>
@@ -18,9 +17,16 @@
 
 // MARK: - Constants & Preference Keys
 
+typedef NS_ENUM(NSInteger, LTFDarkMode) {
+    LTFDarkModeOff = 0,
+    LTFDarkModeFollow = 1,
+    LTFDarkModeForce = 2
+};
+
 static NSString * const kLTFKeyClearTabBar = @"LiquidTabFix.clearTabBarBackground";
 static NSString * const kLTFKeyHideBottomEdge = @"LiquidTabFix.hideBottomEdgeEffect";
-static NSString * const kLTFKeyAdaptiveDark = @"LiquidTabFix.adaptiveDarkMode";
+static NSString * const kLTFKeyDarkMode = @"LiquidTabFix.darkMode";
+static NSString * const kLTFKeyAdaptiveDark = @"LiquidTabFix.adaptiveDarkMode"; // legacy migration
 static NSString * const kLTFPreferencesChangedNotification = @"LiquidTabFixPreferencesChangedNotification";
 
 // Associated Object Keys
@@ -41,7 +47,7 @@ static NSString * const kLTFApplyingDarkKey = @"kLTFApplyingDarkKey";
 // In-memory cached preferences (populated lazily, never inside %ctor)
 static BOOL gLTFClearTabBar = YES;
 static BOOL gLTFHideBottomEdge = YES;
-static BOOL gLTFAdaptiveDark = NO;
+static LTFDarkMode gLTFDarkMode = LTFDarkModeOff;
 static BOOL gLTFRefreshScheduled = NO;
 static BOOL gLTFAdaptiveDarkGroupInited = NO;
 
@@ -50,8 +56,11 @@ static BOOL gLTFAdaptiveDarkGroupInited = NO;
 static void LTFEnsurePrefsLoaded(void);
 static BOOL LTFIsClearTabBarEnabled(void);
 static BOOL LTFIsHideBottomEdgeEnabled(void);
-static BOOL LTFIsAdaptiveDarkEnabled(void);
+static LTFDarkMode LTFGetDarkMode(void);
+static BOOL LTFIsDarkModeFeatureEnabled(void);
+static BOOL LTFShouldApplyDarkNow(void);
 static void LTFSetPreference(NSString *key, BOOL value);
+static void LTFSetDarkMode(LTFDarkMode mode);
 static void LTFResetPreferences(void);
 
 static UIImage *LTFSharedEmptyImage(void);
@@ -85,11 +94,23 @@ static void LTFEnsurePrefsLoaded(void) {
             [defaults registerDefaults:registered];
             gLTFClearTabBar = [defaults boolForKey:kLTFKeyClearTabBar];
             gLTFHideBottomEdge = [defaults boolForKey:kLTFKeyHideBottomEdge];
-            gLTFAdaptiveDark = [defaults boolForKey:kLTFKeyAdaptiveDark];
+
+            id savedMode = [defaults objectForKey:kLTFKeyDarkMode];
+            if (savedMode != nil) {
+                NSInteger mode = [defaults integerForKey:kLTFKeyDarkMode];
+                if (mode < LTFDarkModeOff || mode > LTFDarkModeForce) {
+                    mode = LTFDarkModeOff;
+                }
+                gLTFDarkMode = (LTFDarkMode)mode;
+            } else {
+                // Migrate legacy boolean preference once
+                BOOL legacyDark = [defaults boolForKey:kLTFKeyAdaptiveDark];
+                gLTFDarkMode = legacyDark ? LTFDarkModeFollow : LTFDarkModeOff;
+            }
         } @catch (NSException *exception) {
             gLTFClearTabBar = YES;
             gLTFHideBottomEdge = YES;
-            gLTFAdaptiveDark = NO;
+            gLTFDarkMode = LTFDarkModeOff;
         }
     });
 }
@@ -104,9 +125,24 @@ static BOOL LTFIsHideBottomEdgeEnabled(void) {
     return gLTFHideBottomEdge;
 }
 
-static BOOL LTFIsAdaptiveDarkEnabled(void) {
+static LTFDarkMode LTFGetDarkMode(void) {
     LTFEnsurePrefsLoaded();
-    return gLTFAdaptiveDark;
+    return gLTFDarkMode;
+}
+
+static BOOL LTFIsDarkModeFeatureEnabled(void) {
+    return LTFGetDarkMode() != LTFDarkModeOff;
+}
+
+static BOOL LTFShouldApplyDarkNow(void) {
+    LTFDarkMode mode = LTFGetDarkMode();
+    if (mode == LTFDarkModeForce) {
+        return YES;
+    }
+    if (mode == LTFDarkModeFollow) {
+        return LTFIsSystemDarkMode();
+    }
+    return NO;
 }
 
 static void LTFSetPreference(NSString *key, BOOL value) {
@@ -116,12 +152,31 @@ static void LTFSetPreference(NSString *key, BOOL value) {
     } else if ([key isEqualToString:kLTFKeyHideBottomEdge]) {
         gLTFHideBottomEdge = value;
     } else if ([key isEqualToString:kLTFKeyAdaptiveDark]) {
-        gLTFAdaptiveDark = value;
+        gLTFDarkMode = value ? LTFDarkModeFollow : LTFDarkModeOff;
     }
 
     @try {
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         [defaults setBool:value forKey:key];
+        if ([key isEqualToString:kLTFKeyAdaptiveDark]) {
+            [defaults setInteger:(NSInteger)gLTFDarkMode forKey:kLTFKeyDarkMode];
+        }
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+}
+
+static void LTFSetDarkMode(LTFDarkMode mode) {
+    LTFEnsurePrefsLoaded();
+    if (mode < LTFDarkModeOff || mode > LTFDarkModeForce) {
+        mode = LTFDarkModeOff;
+    }
+    gLTFDarkMode = mode;
+
+    @try {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setInteger:(NSInteger)mode forKey:kLTFKeyDarkMode];
+        [defaults setBool:(mode != LTFDarkModeOff) forKey:kLTFKeyAdaptiveDark];
         [defaults synchronize];
     } @catch (NSException *exception) {
     }
@@ -131,12 +186,13 @@ static void LTFResetPreferences(void) {
     LTFEnsurePrefsLoaded();
     gLTFClearTabBar = YES;
     gLTFHideBottomEdge = YES;
-    gLTFAdaptiveDark = NO;
+    gLTFDarkMode = LTFDarkModeOff;
 
     @try {
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         [defaults setBool:YES forKey:kLTFKeyClearTabBar];
         [defaults setBool:YES forKey:kLTFKeyHideBottomEdge];
+        [defaults setInteger:(NSInteger)LTFDarkModeOff forKey:kLTFKeyDarkMode];
         [defaults setBool:NO forKey:kLTFKeyAdaptiveDark];
         [defaults synchronize];
     } @catch (NSException *exception) {
@@ -711,12 +767,7 @@ static void LTFRestoreAdaptiveDarkOnView(UIView *view) {
 
 static void LTFApplyAdaptiveDarkToView(UIView *view) {
     if (!view || ![NSThread isMainThread]) return;
-    if (!LTFIsAdaptiveDarkEnabled()) {
-        LTFRestoreAdaptiveDarkOnView(view);
-        return;
-    }
-
-    if (!LTFIsSystemDarkMode()) {
+    if (!LTFShouldApplyDarkNow()) {
         LTFRestoreAdaptiveDarkOnView(view);
         return;
     }
@@ -812,9 +863,9 @@ static NSString *LTFDarkWebViewJS(BOOL enable) {
 
 static void LTFApplyDarkCSSToWebView(WKWebView *webView, BOOL allowRemoveWhenOff) {
     if (!webView || ![NSThread isMainThread]) return;
-    BOOL enabled = LTFIsAdaptiveDarkEnabled();
+    BOOL enabled = LTFIsDarkModeFeatureEnabled();
     if (!enabled && !allowRemoveWhenOff) return;
-    BOOL shouldDark = enabled && LTFIsSystemDarkMode();
+    BOOL shouldDark = LTFShouldApplyDarkNow();
     NSString *js = LTFDarkWebViewJS(shouldDark);
     @try {
         [webView evaluateJavaScript:js completionHandler:nil];
@@ -873,7 +924,7 @@ static void LTFScheduleRefreshAllWindows(void) {
             windows = [UIApplication sharedApplication].windows;
         }
 
-        BOOL darkActive = LTFIsAdaptiveDarkEnabled() && LTFIsSystemDarkMode();
+        BOOL darkActive = LTFShouldApplyDarkNow();
 
         for (UIWindow *win in windows) {
             if (LTFIsPrivateOrSystemWindow(win)) continue;
@@ -956,14 +1007,74 @@ static void LTFScheduleRefreshAllWindows(void) {
     return (section == 0) ? @"显示与外观" : nil;
 }
 
+- (NSString *)ltf_darkModeSubtitleForMode:(LTFDarkMode)mode {
+    switch (mode) {
+        case LTFDarkModeFollow:
+            return @"读取系统深浅色，深色下适配窗口与白底黑字";
+        case LTFDarkModeForce:
+            return @"忽略系统外观与 App 浅色锁，强制启用深色适配";
+        case LTFDarkModeOff:
+        default:
+            return @"已关闭，对视图与 WebView 零 Hook、零开销";
+    }
+}
+
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"切换「自适应深色模式（实验性）」后重开 App 效果最完整（关闭时对视图与 WebView 零 Hook）。三指长按屏幕 0.7 秒可随时呼出此面板。";
+        return @"切换「深色模式」后重开 App 效果最完整（关闭时零 Hook）。「强制深色」不依赖系统外观检测，适合被写死浅色的 App。三指长按屏幕 0.7 秒可随时呼出此面板。";
     }
-    return @"偏好设置按 App 独立保存（LiquidTabFix v2.0.2）";
+    return @"偏好设置按 App 独立保存（LiquidTabFix v2.3.0）";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0 && indexPath.row == 2) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        UILabel *titleLabel = [[UILabel alloc] init];
+        titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        titleLabel.text = @"深色模式（实验性）";
+        titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+
+        UILabel *subtitleLabel = [[UILabel alloc] init];
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        subtitleLabel.tag = 9001;
+        LTFDarkMode currentMode = LTFGetDarkMode();
+        subtitleLabel.text = [self ltf_darkModeSubtitleForMode:currentMode];
+        subtitleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        subtitleLabel.numberOfLines = 0;
+        if (@available(iOS 13.0, *)) {
+            subtitleLabel.textColor = [UIColor secondaryLabelColor];
+        } else {
+            subtitleLabel.textColor = [UIColor grayColor];
+        }
+
+        UISegmentedControl *segmented = [[UISegmentedControl alloc] initWithItems:@[@"关闭", @"跟随系统", @"强制深色"]];
+        segmented.translatesAutoresizingMaskIntoConstraints = NO;
+        segmented.selectedSegmentIndex = (NSInteger)currentMode;
+        [segmented addTarget:self action:@selector(ltf_darkModeChanged:) forControlEvents:UIControlEventValueChanged];
+
+        [cell.contentView addSubview:titleLabel];
+        [cell.contentView addSubview:subtitleLabel];
+        [cell.contentView addSubview:segmented];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [titleLabel.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12.0],
+            [titleLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
+            [titleLabel.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+
+            [subtitleLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:4.0],
+            [subtitleLabel.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
+            [subtitleLabel.trailingAnchor constraintEqualToAnchor:titleLabel.trailingAnchor],
+
+            [segmented.topAnchor constraintEqualToAnchor:subtitleLabel.bottomAnchor constant:10.0],
+            [segmented.leadingAnchor constraintEqualToAnchor:titleLabel.leadingAnchor],
+            [segmented.trailingAnchor constraintEqualToAnchor:titleLabel.trailingAnchor],
+            [segmented.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12.0]
+        ]];
+        return cell;
+    }
+
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
 
     if (indexPath.section == 0) {
@@ -976,14 +1087,10 @@ static void LTFScheduleRefreshAllWindows(void) {
             cell.textLabel.text = @"透明穿透底栏";
             cell.detailTextLabel.text = @"移除底栏白底条，保留悬浮胶囊与凸起按钮";
             toggle.on = LTFIsClearTabBarEnabled();
-        } else if (indexPath.row == 1) {
+        } else {
             cell.textLabel.text = @"移除底部边缘模糊带";
             cell.detailTextLabel.text = @"隐藏 iOS 26/27 底部 Scroll Edge 模糊，不动顶部";
             toggle.on = LTFIsHideBottomEdgeEnabled();
-        } else {
-            cell.textLabel.text = @"自适应深色模式（实验性）";
-            cell.detailTextLabel.text = @"跟随系统深浅色，深色下强制适配窗口与白底黑字";
-            toggle.on = LTFIsAdaptiveDarkEnabled();
         }
 
         cell.detailTextLabel.numberOfLines = 0;
@@ -1009,11 +1116,24 @@ static void LTFScheduleRefreshAllWindows(void) {
         LTFSetPreference(kLTFKeyClearTabBar, sender.isOn);
     } else if (sender.tag == 1) {
         LTFSetPreference(kLTFKeyHideBottomEdge, sender.isOn);
-    } else if (sender.tag == 2) {
-        LTFSetPreference(kLTFKeyAdaptiveDark, sender.isOn);
-        if (sender.isOn) {
-            LTFInitAdaptiveDarkGroupIfNeeded();
-        }
+    }
+
+    [[NSNotificationCenter defaultCenter] postNotificationName:kLTFPreferencesChangedNotification object:nil];
+    LTFScheduleRefreshAllWindows();
+}
+
+- (void)ltf_darkModeChanged:(UISegmentedControl *)sender {
+    LTFDarkMode mode = (LTFDarkMode)sender.selectedSegmentIndex;
+    LTFSetDarkMode(mode);
+    if (mode != LTFDarkModeOff) {
+        LTFInitAdaptiveDarkGroupIfNeeded();
+    }
+
+    NSIndexPath *darkIndexPath = [NSIndexPath indexPathForRow:2 inSection:0];
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:darkIndexPath];
+    UILabel *subtitleLabel = (UILabel *)[cell.contentView viewWithTag:9001];
+    if ([subtitleLabel isKindOfClass:[UILabel class]]) {
+        subtitleLabel.text = [self ltf_darkModeSubtitleForMode:mode];
     }
 
     [[NSNotificationCenter defaultCenter] postNotificationName:kLTFPreferencesChangedNotification object:nil];
@@ -1143,7 +1263,7 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 - (void)makeKeyAndVisible {
     %orig;
     LTFInstallGestureOnWindow(self);
-    if (LTFIsAdaptiveDarkEnabled() && !LTFIsPrivateOrSystemWindow(self)) {
+    if (LTFIsDarkModeFeatureEnabled() && !LTFIsPrivateOrSystemWindow(self)) {
         LTFApplyAdaptiveDarkToView(self);
     }
 }
@@ -1245,7 +1365,7 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
         }
     } @catch (NSException *exception) {
     }
-    if (LTFIsAdaptiveDarkEnabled() && LTFIsSystemDarkMode()) {
+    if (LTFShouldApplyDarkNow()) {
         @try {
             if (@available(iOS 13.0, *)) {
                 if (!LTFIsInsideSettingsView(self.viewIfLoaded)) {
@@ -1290,10 +1410,9 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UIWindow
 
 - (void)setOverrideUserInterfaceStyle:(UIUserInterfaceStyle)style {
-    if (LTFIsAdaptiveDarkEnabled() &&
+    if (LTFShouldApplyDarkNow() &&
         !LTFIsApplyingDark() &&
         !LTFIsPrivateOrSystemWindow(self) &&
-        LTFIsSystemDarkMode() &&
         style != UIUserInterfaceStyleDark) {
         if (objc_getAssociatedObject(self, kLTFOrigUserInterfaceStyleKey) == nil) {
             objc_setAssociatedObject(self, kLTFOrigUserInterfaceStyleKey, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1306,7 +1425,7 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     %orig;
-    if (!LTFIsAdaptiveDarkEnabled() || LTFIsPrivateOrSystemWindow(self)) return;
+    if (LTFGetDarkMode() != LTFDarkModeFollow || LTFIsPrivateOrSystemWindow(self)) return;
     if (!previousTraitCollection) return;
     if (@available(iOS 13.0, *)) {
         if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
@@ -1320,9 +1439,8 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UIViewController
 
 - (void)setOverrideUserInterfaceStyle:(UIUserInterfaceStyle)style {
-    if (LTFIsAdaptiveDarkEnabled() &&
+    if (LTFShouldApplyDarkNow() &&
         !LTFIsInsideSettingsView(self.viewIfLoaded) &&
-        LTFIsSystemDarkMode() &&
         style != UIUserInterfaceStyleDark) {
         %orig(UIUserInterfaceStyleDark);
         return;
@@ -1336,12 +1454,12 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (void)didMoveToWindow {
     %orig;
-    if (!LTFIsAdaptiveDarkEnabled()) return;
+    if (!LTFIsDarkModeFeatureEnabled()) return;
     LTFApplyAdaptiveDarkToView(self);
 }
 
 - (void)setBackgroundColor:(UIColor *)backgroundColor {
-    if (!LTFIsAdaptiveDarkEnabled()) {
+    if (!LTFIsDarkModeFeatureEnabled()) {
         %orig;
         return;
     }
@@ -1349,7 +1467,7 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
         !LTFIsApplyingDark() &&
         ![self isKindOfClass:[UIButton class]] &&
         !LTFShouldSkipDarkView(self) &&
-        LTFIsSystemDarkMode() &&
+        LTFShouldApplyDarkNow() &&
         LTFIsNearWhiteOpaque(backgroundColor)) {
         objc_setAssociatedObject(self, kLTFOrigBgColorKey, backgroundColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         %orig(LTFDarkBackgroundForView(self));
@@ -1363,14 +1481,14 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UILabel
 
 - (void)setTextColor:(UIColor *)textColor {
-    if (!LTFIsAdaptiveDarkEnabled()) {
+    if (!LTFIsDarkModeFeatureEnabled()) {
         %orig;
         return;
     }
     if ([NSThread isMainThread] &&
         !LTFIsApplyingDark() &&
         !LTFShouldSkipDarkView(self) &&
-        LTFIsSystemDarkMode() &&
+        LTFShouldApplyDarkNow() &&
         LTFIsNearBlackOpaque(textColor)) {
         objc_setAssociatedObject(self, kLTFOrigTextColorKey, textColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         %orig(LTFDarkTextColor());
@@ -1384,14 +1502,14 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UITextView
 
 - (void)setTextColor:(UIColor *)textColor {
-    if (!LTFIsAdaptiveDarkEnabled()) {
+    if (!LTFIsDarkModeFeatureEnabled()) {
         %orig;
         return;
     }
     if ([NSThread isMainThread] &&
         !LTFIsApplyingDark() &&
         !LTFShouldSkipDarkView(self) &&
-        LTFIsSystemDarkMode() &&
+        LTFShouldApplyDarkNow() &&
         LTFIsNearBlackOpaque(textColor)) {
         objc_setAssociatedObject(self, kLTFOrigTextColorKey, textColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         %orig(LTFDarkTextColor());
@@ -1405,14 +1523,14 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 %hook UITextField
 
 - (void)setTextColor:(UIColor *)textColor {
-    if (!LTFIsAdaptiveDarkEnabled()) {
+    if (!LTFIsDarkModeFeatureEnabled()) {
         %orig;
         return;
     }
     if ([NSThread isMainThread] &&
         !LTFIsApplyingDark() &&
         !LTFShouldSkipDarkView(self) &&
-        LTFIsSystemDarkMode() &&
+        LTFShouldApplyDarkNow() &&
         LTFIsNearBlackOpaque(textColor)) {
         objc_setAssociatedObject(self, kLTFOrigTextColorKey, textColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         %orig(LTFDarkTextColor());
@@ -1427,13 +1545,13 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (instancetype)initWithFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
     WKWebView *wv = %orig;
-    if (!LTFIsAdaptiveDarkEnabled()) {
+    if (!LTFIsDarkModeFeatureEnabled()) {
         return wv;
     }
     @try {
         if (wv && configuration.userContentController &&
             ![objc_getAssociatedObject(wv, kLTFWebScriptInstalledKey) boolValue]) {
-            NSString *scriptSource = LTFDarkWebViewJS(LTFIsSystemDarkMode());
+            NSString *scriptSource = LTFDarkWebViewJS(LTFShouldApplyDarkNow());
             WKUserScript *script = [[WKUserScript alloc] initWithSource:scriptSource
                                                           injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
                                                        forMainFrameOnly:YES];
@@ -1447,13 +1565,13 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (void)didMoveToWindow {
     %orig;
-    if (!LTFIsAdaptiveDarkEnabled()) return;
+    if (!LTFIsDarkModeFeatureEnabled()) return;
     LTFApplyDarkCSSToWebView(self, NO);
 }
 
 - (WKNavigation *)loadRequest:(NSURLRequest *)request {
     WKNavigation *nav = %orig;
-    if (!LTFIsAdaptiveDarkEnabled()) {
+    if (!LTFIsDarkModeFeatureEnabled()) {
         return nav;
     }
     __weak WKWebView *weakSelf = self;
@@ -1467,7 +1585,7 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
 
 - (WKNavigation *)loadHTMLString:(NSString *)string baseURL:(NSURL *)baseURL {
     WKNavigation *nav = %orig;
-    if (!LTFIsAdaptiveDarkEnabled()) {
+    if (!LTFIsDarkModeFeatureEnabled()) {
         return nav;
     }
     __weak WKWebView *weakSelf = self;
@@ -1498,7 +1616,7 @@ static void LTFInitAdaptiveDarkGroupIfNeeded(void) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
-                    if (LTFIsAdaptiveDarkEnabled()) {
+                    if (LTFIsDarkModeFeatureEnabled()) {
                         LTFInitAdaptiveDarkGroupIfNeeded();
                         LTFScheduleRefreshAllWindows();
                     }

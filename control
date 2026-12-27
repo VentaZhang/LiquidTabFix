@@ -1,8 +1,8 @@
 Package: com.liquidtabfix.tweak
 Name: LiquidTabFix
-Version: 2.0.2
+Version: 2.3.0
 Architecture: iphoneos-arm64
-Description: Transparent UITabBar, iOS 26/27 bottom scroll edge blur removal, crash-hardened %group architecture, system-aware adaptive dark mode, and 3-finger long-press in-app settings panel.
+Description: Transparent UITabBar, iOS 26/27 bottom scroll edge blur removal, crash-hardened %group architecture, 3-state dark mode (Off / Follow System / Force Dark), and 3-finger long-press in-app settings panel.
 Maintainer: LiquidTabFix
 Author: LiquidTabFix
 Section: Tweaks
