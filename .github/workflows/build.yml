@@ -1,0 +1,50 @@
+name: Build LiquidTabFix
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (ldid & dpkg)
+        run: |
+          brew install ldid dpkg
+
+      - name: Install Theos and link Xcode iOS SDK
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "Using iOS SDK ${SDK_VER} at ${SDK_PATH}"
+          mkdir -p "$HOME/theos/sdks"
+          ln -sfn "$SDK_PATH" "$HOME/theos/sdks/iPhoneOS${SDK_VER}.sdk"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build tweak (.deb and .dylib)
+        run: |
+          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          mkdir -p dist
+          cp packages/*.deb dist/
+          DYLIB_PATH="$(find .theos/obj -name 'LiquidTabFix.dylib' -type f | head -n 1)"
+          if [ -z "$DYLIB_PATH" ]; then
+            echo "Error: LiquidTabFix.dylib not found under .theos/obj"
+            exit 1
+          fi
+          cp "$DYLIB_PATH" dist/LiquidTabFix.dylib
+          ls -lh dist/
+
+      - name: Upload compiled artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiquidTabFix-artifacts
+          path: dist/
+          if-no-files-found: error
