@@ -1,8 +1,8 @@
-Package: com.user.liquidtabfix
+Package: com.liquidtabfix.tweak
 Name: LiquidTabFix
-Version: 1.0.0
+Version: 2.0.0
 Architecture: iphoneos-arm64
-Description: Removes opaque legacy UITabBar background strips to reveal the iOS 26/27 Liquid Glass floating capsule while preserving raised buttons, badges, and glass platters.
+Description: Transparent UITabBar, iOS 26/27 bottom scroll edge blur removal, experimental adaptive dark mode, and 3-finger long-press in-app settings panel.
 Maintainer: LiquidTabFix
 Author: LiquidTabFix
 Section: Tweaks
