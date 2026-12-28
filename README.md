@@ -32,3 +32,4 @@
 2. 打开仓库的 **Actions** 页面，选择 **Build LiquidTabFix** 工作流。
 3. 工作流会在 `macos-26` runner 上安装 `ldid`、`dpkg`、`make` 与 `Theos`，链接 Xcode 自带的 iOS SDK，并编译产出 **rootless** `.deb` 与 `LiquidTabFix.dylib`。
 4. 在本次运行页面的 **Artifacts** 区域下载 `LiquidTabFix-v2-artifacts`。
+
