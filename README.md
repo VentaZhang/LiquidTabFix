@@ -1,6 +1,6 @@
-# LiquidTabFix v2 (2.3.0)
+# LiquidTabFix v2 (2.4.0)
 
-`LiquidTabFix` v2 是一款面向 iOS 26/27 Liquid Glass 生态的轻量 Theos 插件（`arm64` / `rootless`），用于优化底部 Tab 栏的液态玻璃样式，去除实心白底堆叠和底部硬边缘模糊，并提供支持「强制深色」的三档深色模式。
+`LiquidTabFix` v2 是一款面向 iOS 26/27 Liquid Glass 生态的轻量 Theos 插件（`arm64` / `rootless`），用于优化底部 Tab 栏的液态玻璃样式，去除实心白底堆叠和底部硬边缘模糊，并提供支持「按时间」与「强制深色」的三档深色模式。
 
 ## 手势呼出设置面板
 
@@ -15,14 +15,16 @@
 | --- | --- | --- | --- |
 | **透明穿透底栏** | `LiquidTabFix.clearTabBarBackground` | `YES` | 移除 `UITabBar` / `_UIBarBackground` 实心白底条，启用透明 `UITabBarAppearance` 与底部内容延伸（`UIRectEdgeBottom`），保护凸起中间按钮、小红点徽标和 Liquid Glass 胶囊视图。 |
 | **移除底部边缘模糊带** | `LiquidTabFix.hideBottomEdgeEffect` | `YES` | 通过签名校验 + `@try/@catch` 安全隐藏 iOS 26/27 底部 `UIScrollEdgeEffect` / `bottomEdgeEffect` / 底部 `_UIScrollPocket` 模糊带，**绝不触碰顶部边缘效果** 或浮动胶囊本身。 |
-| **深色模式（实验性）** | `LiquidTabFix.darkMode` | `0`（关闭） | 三档分段控件：`0` 关闭（零 Hook、零开销）、`1` 跟随系统（读取系统外观）、`2` **强制深色**（跳过系统外观检测，无视 `Info.plist` 浅色锁，强制启用深色适配）。自动兼容旧版 `LiquidTabFix.adaptiveDarkMode` 偏好迁移。 |
+| **深色模式（实验性）** | `LiquidTabFix.darkMode` | `0`（关闭） | 三档分段控件：`0` 关闭（零 Hook、零开销）、`1` **按时间**（默认 `06:00` 浅色、`17:30` 深色，可在面板内用时间选择器自定义）、`2` **强制深色**（始终强制启用深色适配）。 |
+| **浅色开始时间** | `LiquidTabFix.lightStartMinutes` | `360`（`06:00`） | 仅在「按时间」模式下展开显示，支持 24 小时制自定义。 |
+| **深色开始时间** | `LiquidTabFix.darkStartMinutes` | `1050`（`17:30`） | 仅在「按时间」模式下展开显示，支持 24 小时制自定义。 |
 
-## v2.3.0 主要更新
+## v2.4.0 主要更新
 
-- **三档深色模式分段控件**：将原开关升级为 `关闭 / 跟随系统 / 强制深色` 分段控件。
-- **新增强制深色（不跟随系统）**：选择「强制深色」时直接跳过 `CFPreferencesCopyAppValue("AppleInterfaceStyle")` 与 `UIScreen.traitCollection` 检测，解决部分 App 沙盒/写死浅色导致无法触发深色的问题。
-- **统一判断收口**：所有 `UIWindow`、`UIViewController`、`UIView`、`UILabel`/`UITextView`/`UITextField` 和 `WKWebView` 的深色 Hook 统一通过 `LTFShouldApplyDarkNow()` 判断；关闭状态下依然完全不初始化 `AdaptiveDarkGroup`。
-- **兼容旧偏好迁移**：首次读取时若尚未写入 `LiquidTabFix.darkMode`，会自动读取旧版 `LiquidTabFix.adaptiveDarkMode` 进行迁移。
+- **移除「跟随系统」，改为「按时间」**：彻底移除在沙盒/锁定浅色 App 中失效的 `AppleInterfaceStyle` 与 `traitCollection` 检测逻辑，分段控件保持清爽 3 档：`关闭 / 按时间 / 强制深色`。
+- **可自定义时间段**：默认 **06:00 浅色、17:30 深色**，选中「按时间」时自动展开两行原生 `UIDatePicker`（24 小时制 `HH:mm`），兼容常规和跨午夜反向区间。
+- **低开销自动切换**：启动与切回前台时检查时间，并使用单次精准 `NSTimer` 对齐下一个切换点自动刷新，零每秒轮询。
+- **兼容旧版偏好**：保留旧版 `LiquidTabFix.adaptiveDarkMode` 自动迁移（原开启迁移至「按时间」）。
 
 ## GitHub Actions 云端编译步骤
 

@@ -1,12 +1,12 @@
 //
 //  Tweak.xm
-//  LiquidTabFix v2.3.0
+//  LiquidTabFix v2.4.0
 //
-//  Changes in v2.3.0:
-//  1. Upgraded Dark Mode to 3-state enum (Off / Follow System / Force Dark) with Scheme B segmented control in settings panel
-//  2. Added Force Dark mode bypassing system AppleInterfaceStyle & traitCollection detection (fixes apps locked to Light mode)
-//  3. Unified dark-mode decision via LTFShouldApplyDarkNow() and migrated legacy LiquidTabFix.adaptiveDarkMode preference
-//  4. Preserved lazy-loaded in-memory caching and zero-hook overhead when Dark Mode is Off
+//  Changes in v2.4.0:
+//  1. Replaced unreliable "Follow System" mode with time-based "Schedule" mode (Off / Schedule / Force Dark)
+//  2. Default schedule: Light at 06:00, Dark at 17:30 (configurable via UIDatePicker in settings panel)
+//  3. Removed CFPreferencesCopyAppValue / UIScreen.traitCollection dark-mode detection entirely
+//  4. Added single-shot transition timer + foreground/active observers for automatic switching on schedule boundaries
 //
 
 #import <UIKit/UIKit.h>
@@ -19,13 +19,18 @@
 
 typedef NS_ENUM(NSInteger, LTFDarkMode) {
     LTFDarkModeOff = 0,
-    LTFDarkModeFollow = 1,
+    LTFDarkModeSchedule = 1,
     LTFDarkModeForce = 2
 };
+
+static const NSInteger kLTFDefaultLightStartMinutes = 6 * 60;       // 06:00
+static const NSInteger kLTFDefaultDarkStartMinutes = 17 * 60 + 30;  // 17:30
 
 static NSString * const kLTFKeyClearTabBar = @"LiquidTabFix.clearTabBarBackground";
 static NSString * const kLTFKeyHideBottomEdge = @"LiquidTabFix.hideBottomEdgeEffect";
 static NSString * const kLTFKeyDarkMode = @"LiquidTabFix.darkMode";
+static NSString * const kLTFKeyLightStartMinutes = @"LiquidTabFix.lightStartMinutes";
+static NSString * const kLTFKeyDarkStartMinutes = @"LiquidTabFix.darkStartMinutes";
 static NSString * const kLTFKeyAdaptiveDark = @"LiquidTabFix.adaptiveDarkMode"; // legacy migration
 static NSString * const kLTFPreferencesChangedNotification = @"LiquidTabFixPreferencesChangedNotification";
 
@@ -48,8 +53,11 @@ static NSString * const kLTFApplyingDarkKey = @"kLTFApplyingDarkKey";
 static BOOL gLTFClearTabBar = YES;
 static BOOL gLTFHideBottomEdge = YES;
 static LTFDarkMode gLTFDarkMode = LTFDarkModeOff;
+static NSInteger gLTFLightStartMinutes = kLTFDefaultLightStartMinutes;
+static NSInteger gLTFDarkStartMinutes = kLTFDefaultDarkStartMinutes;
 static BOOL gLTFRefreshScheduled = NO;
 static BOOL gLTFAdaptiveDarkGroupInited = NO;
+static NSTimer *gLTFScheduleTimer = nil;
 
 // MARK: - Forward Declarations
 
@@ -57,17 +65,22 @@ static void LTFEnsurePrefsLoaded(void);
 static BOOL LTFIsClearTabBarEnabled(void);
 static BOOL LTFIsHideBottomEdgeEnabled(void);
 static LTFDarkMode LTFGetDarkMode(void);
+static NSInteger LTFGetLightStartMinutes(void);
+static NSInteger LTFGetDarkStartMinutes(void);
 static BOOL LTFIsDarkModeFeatureEnabled(void);
 static BOOL LTFShouldApplyDarkNow(void);
+static BOOL LTFIsScheduleDarkNow(void);
 static void LTFSetPreference(NSString *key, BOOL value);
 static void LTFSetDarkMode(LTFDarkMode mode);
+static void LTFSetLightStartMinutes(NSInteger minutes);
+static void LTFSetDarkStartMinutes(NSInteger minutes);
 static void LTFResetPreferences(void);
+static void LTFUpdateScheduleTimer(void);
 
 static UIImage *LTFSharedEmptyImage(void);
 static BOOL LTFIsInsideSettingsView(UIView *view);
 static BOOL LTFIsGlassOrPlatterView(UIView *view);
 static BOOL LTFIsMapView(UIView *view);
-static BOOL LTFIsSystemDarkMode(void);
 
 static void LTFApplyClearTabBar(UITabBar *tabBar);
 static void LTFApplyBottomEdgeEffectForScrollView(UIScrollView *scrollView);
@@ -81,6 +94,13 @@ static void LTFInitAdaptiveDarkGroupIfNeeded(void);
 
 // MARK: - Preferences (In-Memory Cached & Pure Lazy Loading)
 
+static NSInteger LTFClampMinutes(NSInteger minutes) {
+    if (minutes < 0 || minutes >= 24 * 60) {
+        return 0;
+    }
+    return minutes;
+}
+
 static void LTFEnsurePrefsLoaded(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -89,11 +109,15 @@ static void LTFEnsurePrefsLoaded(void) {
             NSDictionary *registered = @{
                 kLTFKeyClearTabBar: @YES,
                 kLTFKeyHideBottomEdge: @YES,
-                kLTFKeyAdaptiveDark: @NO
+                kLTFKeyAdaptiveDark: @NO,
+                kLTFKeyLightStartMinutes: @(kLTFDefaultLightStartMinutes),
+                kLTFKeyDarkStartMinutes: @(kLTFDefaultDarkStartMinutes)
             };
             [defaults registerDefaults:registered];
             gLTFClearTabBar = [defaults boolForKey:kLTFKeyClearTabBar];
             gLTFHideBottomEdge = [defaults boolForKey:kLTFKeyHideBottomEdge];
+            gLTFLightStartMinutes = LTFClampMinutes([defaults integerForKey:kLTFKeyLightStartMinutes]);
+            gLTFDarkStartMinutes = LTFClampMinutes([defaults integerForKey:kLTFKeyDarkStartMinutes]);
 
             id savedMode = [defaults objectForKey:kLTFKeyDarkMode];
             if (savedMode != nil) {
@@ -105,12 +129,14 @@ static void LTFEnsurePrefsLoaded(void) {
             } else {
                 // Migrate legacy boolean preference once
                 BOOL legacyDark = [defaults boolForKey:kLTFKeyAdaptiveDark];
-                gLTFDarkMode = legacyDark ? LTFDarkModeFollow : LTFDarkModeOff;
+                gLTFDarkMode = legacyDark ? LTFDarkModeSchedule : LTFDarkModeOff;
             }
         } @catch (NSException *exception) {
             gLTFClearTabBar = YES;
             gLTFHideBottomEdge = YES;
             gLTFDarkMode = LTFDarkModeOff;
+            gLTFLightStartMinutes = kLTFDefaultLightStartMinutes;
+            gLTFDarkStartMinutes = kLTFDefaultDarkStartMinutes;
         }
     });
 }
@@ -130,8 +156,36 @@ static LTFDarkMode LTFGetDarkMode(void) {
     return gLTFDarkMode;
 }
 
+static NSInteger LTFGetLightStartMinutes(void) {
+    LTFEnsurePrefsLoaded();
+    return gLTFLightStartMinutes;
+}
+
+static NSInteger LTFGetDarkStartMinutes(void) {
+    LTFEnsurePrefsLoaded();
+    return gLTFDarkStartMinutes;
+}
+
 static BOOL LTFIsDarkModeFeatureEnabled(void) {
     return LTFGetDarkMode() != LTFDarkModeOff;
+}
+
+static BOOL LTFIsScheduleDarkNow(void) {
+    LTFEnsurePrefsLoaded();
+    NSDateComponents *comps = [[NSCalendar currentCalendar] components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:[NSDate date]];
+    NSInteger nowMinutes = comps.hour * 60 + comps.minute;
+    NSInteger lightStart = gLTFLightStartMinutes;
+    NSInteger darkStart = gLTFDarkStartMinutes;
+
+    if (lightStart == darkStart) {
+        return NO;
+    }
+    if (darkStart > lightStart) {
+        // Normal day-light / night-dark (e.g. 06:00 light, 17:30 dark)
+        return (nowMinutes >= darkStart || nowMinutes < lightStart);
+    }
+    // Inverted window (e.g. 02:00 dark, 10:00 light)
+    return (nowMinutes >= darkStart && nowMinutes < lightStart);
 }
 
 static BOOL LTFShouldApplyDarkNow(void) {
@@ -139,8 +193,8 @@ static BOOL LTFShouldApplyDarkNow(void) {
     if (mode == LTFDarkModeForce) {
         return YES;
     }
-    if (mode == LTFDarkModeFollow) {
-        return LTFIsSystemDarkMode();
+    if (mode == LTFDarkModeSchedule) {
+        return LTFIsScheduleDarkNow();
     }
     return NO;
 }
@@ -152,7 +206,7 @@ static void LTFSetPreference(NSString *key, BOOL value) {
     } else if ([key isEqualToString:kLTFKeyHideBottomEdge]) {
         gLTFHideBottomEdge = value;
     } else if ([key isEqualToString:kLTFKeyAdaptiveDark]) {
-        gLTFDarkMode = value ? LTFDarkModeFollow : LTFDarkModeOff;
+        gLTFDarkMode = value ? LTFDarkModeSchedule : LTFDarkModeOff;
     }
 
     @try {
@@ -180,6 +234,31 @@ static void LTFSetDarkMode(LTFDarkMode mode) {
         [defaults synchronize];
     } @catch (NSException *exception) {
     }
+    LTFUpdateScheduleTimer();
+}
+
+static void LTFSetLightStartMinutes(NSInteger minutes) {
+    LTFEnsurePrefsLoaded();
+    gLTFLightStartMinutes = LTFClampMinutes(minutes);
+    @try {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setInteger:gLTFLightStartMinutes forKey:kLTFKeyLightStartMinutes];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+    LTFUpdateScheduleTimer();
+}
+
+static void LTFSetDarkStartMinutes(NSInteger minutes) {
+    LTFEnsurePrefsLoaded();
+    gLTFDarkStartMinutes = LTFClampMinutes(minutes);
+    @try {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setInteger:gLTFDarkStartMinutes forKey:kLTFKeyDarkStartMinutes];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+    LTFUpdateScheduleTimer();
 }
 
 static void LTFResetPreferences(void) {
@@ -187,6 +266,8 @@ static void LTFResetPreferences(void) {
     gLTFClearTabBar = YES;
     gLTFHideBottomEdge = YES;
     gLTFDarkMode = LTFDarkModeOff;
+    gLTFLightStartMinutes = kLTFDefaultLightStartMinutes;
+    gLTFDarkStartMinutes = kLTFDefaultDarkStartMinutes;
 
     @try {
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -194,9 +275,12 @@ static void LTFResetPreferences(void) {
         [defaults setBool:YES forKey:kLTFKeyHideBottomEdge];
         [defaults setInteger:(NSInteger)LTFDarkModeOff forKey:kLTFKeyDarkMode];
         [defaults setBool:NO forKey:kLTFKeyAdaptiveDark];
+        [defaults setInteger:kLTFDefaultLightStartMinutes forKey:kLTFKeyLightStartMinutes];
+        [defaults setInteger:kLTFDefaultDarkStartMinutes forKey:kLTFKeyDarkStartMinutes];
         [defaults synchronize];
     } @catch (NSException *exception) {
     }
+    LTFUpdateScheduleTimer();
 }
 
 static UIImage *LTFSharedEmptyImage(void) {
@@ -325,26 +409,58 @@ static BOOL LTFIsRaisedCenterButton(UIView *subview, UITabBar *tabBar) {
     return NO;
 }
 
-// Reads system-level appearance unaffected by App Info.plist UIUserInterfaceStyle = Light
-static BOOL LTFIsSystemDarkMode(void) {
-    CFPropertyListRef styleRef = CFPreferencesCopyAppValue(CFSTR("AppleInterfaceStyle"), kCFPreferencesAnyApplication);
-    if (styleRef != NULL) {
-        BOOL isDark = NO;
-        if (CFGetTypeID(styleRef) == CFStringGetTypeID()) {
-            NSString *styleStr = (__bridge NSString *)styleRef;
-            isDark = ([styleStr caseInsensitiveCompare:@"Dark"] == NSOrderedSame);
-        }
-        CFRelease(styleRef);
-        return isDark;
+static NSDate *LTFNextOccurrenceOfMinutes(NSInteger targetMinutes, NSDate *fromDate) {
+    NSCalendar *calendar = [NSCalendar currentCalendar];
+    NSInteger hour = targetMinutes / 60;
+    NSInteger minute = targetMinutes % 60;
+    NSDateComponents *target = [calendar components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay) fromDate:fromDate];
+    target.hour = hour;
+    target.minute = minute;
+    target.second = 0;
+
+    NSDate *candidate = [calendar dateFromComponents:target];
+    if (!candidate || [candidate timeIntervalSinceDate:fromDate] <= 1.0) {
+        NSDateComponents *oneDay = [[NSDateComponents alloc] init];
+        oneDay.day = 1;
+        candidate = [calendar dateByAddingComponents:oneDay toDate:(candidate ?: fromDate) options:0];
+    }
+    return candidate;
+}
+
+static void LTFUpdateScheduleTimer(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LTFUpdateScheduleTimer();
+        });
+        return;
     }
 
-    if (@available(iOS 13.0, *)) {
-        UIScreen *screen = [UIScreen mainScreen];
-        if (screen && screen.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark) {
-            return YES;
-        }
+    if (gLTFScheduleTimer) {
+        [gLTFScheduleTimer invalidate];
+        gLTFScheduleTimer = nil;
     }
-    return NO;
+
+    if (LTFGetDarkMode() != LTFDarkModeSchedule) {
+        return;
+    }
+
+    NSDate *now = [NSDate date];
+    NSDate *nextLight = LTFNextOccurrenceOfMinutes(gLTFLightStartMinutes, now);
+    NSDate *nextDark = LTFNextOccurrenceOfMinutes(gLTFDarkStartMinutes, now);
+    NSDate *nextFire = nextLight;
+    if (nextDark && (!nextFire || [nextDark timeIntervalSinceDate:nextFire] < 0)) {
+        nextFire = nextDark;
+    }
+    if (!nextFire) return;
+
+    NSTimeInterval interval = MAX(1.0, [nextFire timeIntervalSinceDate:now] + 0.5);
+    gLTFScheduleTimer = [NSTimer scheduledTimerWithTimeInterval:interval
+                                                        repeats:NO
+                                                          block:^(NSTimer *timer) {
+                                                              gLTFScheduleTimer = nil;
+                                                              LTFScheduleRefreshAllWindows();
+                                                              LTFUpdateScheduleTimer();
+                                                          }];
 }
 
 static BOOL LTFIsApplyingDark(void) {
@@ -1000,19 +1116,39 @@ static void LTFScheduleRefreshAllWindows(void) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return (section == 0) ? 3 : 1;
+    if (section == 0) {
+        return (LTFGetDarkMode() == LTFDarkModeSchedule) ? 5 : 3;
+    }
+    return 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     return (section == 0) ? @"显示与外观" : nil;
 }
 
+- (NSString *)ltf_formatMinutes:(NSInteger)minutes {
+    NSInteger h = minutes / 60;
+    NSInteger m = minutes % 60;
+    return [NSString stringWithFormat:@"%02ld:%02ld", (long)h, (long)m];
+}
+
+- (NSDate *)ltf_dateForMinutes:(NSInteger)minutes {
+    NSCalendar *calendar = [NSCalendar currentCalendar];
+    NSDateComponents *comps = [calendar components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay) fromDate:[NSDate date]];
+    comps.hour = minutes / 60;
+    comps.minute = minutes % 60;
+    comps.second = 0;
+    return [calendar dateFromComponents:comps] ?: [NSDate date];
+}
+
 - (NSString *)ltf_darkModeSubtitleForMode:(LTFDarkMode)mode {
     switch (mode) {
-        case LTFDarkModeFollow:
-            return @"读取系统深浅色，深色下适配窗口与白底黑字";
+        case LTFDarkModeSchedule:
+            return [NSString stringWithFormat:@"按本地时间自动切换：%@ 浅色，%@ 深色",
+                    [self ltf_formatMinutes:LTFGetLightStartMinutes()],
+                    [self ltf_formatMinutes:LTFGetDarkStartMinutes()]];
         case LTFDarkModeForce:
-            return @"忽略系统外观与 App 浅色锁，强制启用深色适配";
+            return @"忽略时间与 App 浅色锁，始终强制启用深色适配";
         case LTFDarkModeOff:
         default:
             return @"已关闭，对视图与 WebView 零 Hook、零开销";
@@ -1021,9 +1157,9 @@ static void LTFScheduleRefreshAllWindows(void) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"切换「深色模式」后重开 App 效果最完整（关闭时零 Hook）。「强制深色」不依赖系统外观检测，适合被写死浅色的 App。三指长按屏幕 0.7 秒可随时呼出此面板。";
+        return @"切换「深色模式」后重开 App 效果最完整（关闭时零 Hook）。「按时间」直接读取本地时间，不依赖系统外观检测。三指长按屏幕 0.7 秒可随时呼出此面板。";
     }
-    return @"偏好设置按 App 独立保存（LiquidTabFix v2.3.0）";
+    return @"偏好设置按 App 独立保存（LiquidTabFix v2.4.0）";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1049,7 +1185,7 @@ static void LTFScheduleRefreshAllWindows(void) {
             subtitleLabel.textColor = [UIColor grayColor];
         }
 
-        UISegmentedControl *segmented = [[UISegmentedControl alloc] initWithItems:@[@"关闭", @"跟随系统", @"强制深色"]];
+        UISegmentedControl *segmented = [[UISegmentedControl alloc] initWithItems:@[@"关闭", @"按时间", @"强制深色"]];
         segmented.translatesAutoresizingMaskIntoConstraints = NO;
         segmented.selectedSegmentIndex = (NSInteger)currentMode;
         [segmented addTarget:self action:@selector(ltf_darkModeChanged:) forControlEvents:UIControlEventValueChanged];
@@ -1072,6 +1208,26 @@ static void LTFScheduleRefreshAllWindows(void) {
             [segmented.trailingAnchor constraintEqualToAnchor:titleLabel.trailingAnchor],
             [segmented.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12.0]
         ]];
+        return cell;
+    }
+
+    if (indexPath.section == 0 && (indexPath.row == 3 || indexPath.row == 4)) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        BOOL isLightRow = (indexPath.row == 3);
+        cell.textLabel.text = isLightRow ? @"浅色开始时间" : @"深色开始时间";
+
+        UIDatePicker *picker = [[UIDatePicker alloc] init];
+        picker.datePickerMode = UIDatePickerModeTime;
+        if (@available(iOS 14.0, *)) {
+            picker.preferredDatePickerStyle = UIDatePickerStyleCompact;
+        }
+        picker.locale = [NSLocale localeWithLocaleIdentifier:@"en_GB"]; // 24-hour HH:mm display
+        picker.date = [self ltf_dateForMinutes:(isLightRow ? LTFGetLightStartMinutes() : LTFGetDarkStartMinutes())];
+        picker.tag = isLightRow ? 9101 : 9102;
+        [picker addTarget:self action:@selector(ltf_timePickerChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = picker;
         return cell;
     }
 
@@ -1129,11 +1285,25 @@ static void LTFScheduleRefreshAllWindows(void) {
         LTFInitAdaptiveDarkGroupIfNeeded();
     }
 
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationAutomatic];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kLTFPreferencesChangedNotification object:nil];
+    LTFScheduleRefreshAllWindows();
+}
+
+- (void)ltf_timePickerChanged:(UIDatePicker *)sender {
+    NSDateComponents *comps = [[NSCalendar currentCalendar] components:(NSCalendarUnitHour | NSCalendarUnitMinute) fromDate:sender.date];
+    NSInteger minutes = comps.hour * 60 + comps.minute;
+    if (sender.tag == 9101) {
+        LTFSetLightStartMinutes(minutes);
+    } else if (sender.tag == 9102) {
+        LTFSetDarkStartMinutes(minutes);
+    }
+
     NSIndexPath *darkIndexPath = [NSIndexPath indexPathForRow:2 inSection:0];
     UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:darkIndexPath];
     UILabel *subtitleLabel = (UILabel *)[cell.contentView viewWithTag:9001];
     if ([subtitleLabel isKindOfClass:[UILabel class]]) {
-        subtitleLabel.text = [self ltf_darkModeSubtitleForMode:mode];
+        subtitleLabel.text = [self ltf_darkModeSubtitleForMode:LTFGetDarkMode()];
     }
 
     [[NSNotificationCenter defaultCenter] postNotificationName:kLTFPreferencesChangedNotification object:nil];
@@ -1423,17 +1593,6 @@ static void LTFInstallGestureOnWindow(UIWindow *window) {
     %orig;
 }
 
-- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
-    %orig;
-    if (LTFGetDarkMode() != LTFDarkModeFollow || LTFIsPrivateOrSystemWindow(self)) return;
-    if (!previousTraitCollection) return;
-    if (@available(iOS 13.0, *)) {
-        if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
-            LTFScheduleRefreshAllWindows();
-        }
-    }
-}
-
 %end
 
 %hook UIViewController
@@ -1611,14 +1770,34 @@ static void LTFInitAdaptiveDarkGroupIfNeeded(void) {
 
 %ctor {
     %init(CoreGroup);
-    [[NSNotificationCenter defaultCenter]
-        addObserverForName:UIApplicationDidFinishLaunchingNotification
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
                     if (LTFIsDarkModeFeatureEnabled()) {
                         LTFInitAdaptiveDarkGroupIfNeeded();
                         LTFScheduleRefreshAllWindows();
+                        LTFUpdateScheduleTimer();
+                    }
+                }];
+    [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    if (LTFGetDarkMode() == LTFDarkModeSchedule) {
+                        LTFInitAdaptiveDarkGroupIfNeeded();
+                        LTFScheduleRefreshAllWindows();
+                        LTFUpdateScheduleTimer();
+                    }
+                }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    if (LTFGetDarkMode() == LTFDarkModeSchedule) {
+                        LTFScheduleRefreshAllWindows();
+                        LTFUpdateScheduleTimer();
                     }
                 }];
 }
